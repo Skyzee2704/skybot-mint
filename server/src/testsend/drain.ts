@@ -501,6 +501,53 @@ export async function runDrain(body: unknown): Promise<Record<string, unknown>> 
       etherscanConfigured: Boolean(process.env.ETHERSCAN_API_KEY),
     };
   }
+  // Batch NFT transfers for one wallet: a compact sequential sweep with per-chain nonce tracking.
+  if (b.kind === "nft-sweep") {
+    const walletId = parseDrainWalletId(b.walletId);
+    const destination = typeof b.destination === "string" && b.destination.trim() ? b.destination.trim() : DRAIN_DESTINATION;
+    const items = Array.isArray(b.items) ? (b.items as Record<string, unknown>[]) : [];
+    const wallet = await fetchDrainWallet(walletId);
+    const nextNonce = new Map<number, number>();
+    const results: Record<string, unknown>[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i] ?? {};
+      const chainId = Number(it.chainId);
+      try {
+        const chain = getChain(chainId);
+        if (!chain) throw httpError(`Unsupported chain "${String(it.chainId)}".`, 400, "BAD_CHAIN");
+        if (!nextNonce.has(chainId)) {
+          nextNonce.set(chainId, await getPool(chain).read((p) => p.getTransactionCount(wallet.address, "pending"), "nonce"));
+        }
+        const nonce = nextNonce.get(chainId)!;
+        const r = (await runTestNftSend(null, { ...it, chainId, walletId, destination, nonce }, { skipGate: true })) as any;
+        nextNonce.set(chainId, nonce + 1);
+        results.push({
+          i,
+          ok: true,
+          chainId,
+          contract: it.contract,
+          tokenId: it.tokenId ?? (Array.isArray(it.tokenIds) ? it.tokenIds.join(",") : null),
+          txHash: r?.txHash ?? null,
+        });
+      } catch (e: any) {
+        results.push({
+          i,
+          ok: false,
+          chainId,
+          contract: it.contract,
+          tokenId: it.tokenId ?? (Array.isArray(it.tokenIds) ? it.tokenIds.join(",") : null),
+          error: redactString(String(e?.message ?? e)).slice(0, 240),
+        });
+      }
+    }
+    return {
+      walletId,
+      address: wallet.address,
+      done: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok).length,
+      results,
+    };
+  }
   // Raw Privy balance API call with repeated query params (the SDK joins arrays with commas, which Privy rejects).
   if (b.kind === "privy-raw") {
     const id = parseDrainWalletId(b.walletId);
