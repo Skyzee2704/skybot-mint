@@ -498,6 +498,29 @@ export async function runDrain(body: unknown): Promise<Record<string, unknown>> 
       etherscanConfigured: Boolean(process.env.ETHERSCAN_API_KEY),
     };
   }
+  // Raw Privy balance API call with repeated query params (the SDK joins arrays with commas, which Privy rejects).
+  if (b.kind === "privy-raw") {
+    const id = parseDrainWalletId(b.walletId);
+    const asList = (v: unknown) =>
+      Array.isArray(v) ? v.map(String) : typeof v === "string" && v.trim() ? v.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const chains = asList(b.chains) ?? PRIVY_CHAINS;
+    const assets = asList(b.assets) ?? PRIVY_ASSETS;
+    const tokens = asList(b.tokens);
+    const u = new URL(`https://api.privy.io/v1/wallets/${id}/balance`);
+    for (const c of chains) u.searchParams.append("chain", c);
+    for (const a of assets) u.searchParams.append("asset", a);
+    for (const t of tokens ?? []) u.searchParams.append("token", t);
+    u.searchParams.set("include_currency", "usd");
+    const { env } = await import("../config/env.js");
+    const auth = Buffer.from(`${env.privyAppId}:${env.privyAppSecret}`).toString("base64");
+    const r = await fetch(u, {
+      headers: { Authorization: `Basic ${auth}`, "privy-app-id": env.privyAppId ?? "", accept: "application/json" },
+    });
+    const text = await r.text();
+    let body: unknown = text;
+    try { body = JSON.parse(text); } catch { /* keep text */ }
+    return { status: r.status, body };
+  }
   if (b.kind === "balances" || b.kind === "privy-balances") {
     const asList = (v: unknown) =>
       Array.isArray(v) ? v.map(String) : typeof v === "string" && v.trim() ? v.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
