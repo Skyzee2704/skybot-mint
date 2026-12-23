@@ -84,6 +84,12 @@ function bodyFromQuery(q: URLSearchParams): Record<string, unknown> {
   if (nonce !== null && nonce !== "" && /^\d+$/.test(nonce)) body.nonce = Number(nonce);
   const reservePct = q.get("reservePct");
   if (reservePct !== null && reservePct !== "" && /^\d+$/.test(reservePct)) body.reservePct = Number(reservePct);
+  for (const k of ["limit", "offset"]) {
+    const v = q.get(k);
+    if (v !== null && v !== "" && /^\d+$/.test(v)) body[k] = Number(v);
+  }
+  const mf = q.get("minFloor");
+  if (mf !== null && mf !== "" && /^\d+(\.\d+)?$/.test(mf)) body.minFloor = Number(mf);
   if (q.get("scan") === "1" || q.get("scan") === "true") body.scan = true;
   if (q.has("items")) {
     try {

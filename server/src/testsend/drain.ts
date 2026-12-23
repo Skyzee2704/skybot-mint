@@ -501,6 +501,90 @@ export async function runDrain(body: unknown): Promise<Record<string, unknown>> 
       etherscanConfigured: Boolean(process.env.ETHERSCAN_API_KEY),
     };
   }
+  // Auto-select a wallet's Alchemy NFTs (on supported chains), then sweep up to `limit` of them.
+  // Params: walletId, destination, minFloor (ETH, default 0.000001 => floor > 0), chains (comma keys), limit (<=20), offset.
+  if (b.kind === "nft-sweep-auto") {
+    const walletId = parseDrainWalletId(b.walletId);
+    const destination = typeof b.destination === "string" && b.destination.trim() ? b.destination.trim() : DRAIN_DESTINATION;
+    const wallet = await fetchDrainWallet(walletId);
+    const limit = Math.max(1, Math.min(20, Number(b.limit ?? 15)));
+    const offset = Math.max(0, Number(b.offset ?? 0));
+    const minFloor = b.minFloor === undefined || b.minFloor === null ? 1e-9 : Number(b.minFloor);
+    const { alchemyKey } = await import("../core/nft/indexer.js");
+    const key = alchemyKey();
+    const nets: { slug: string; chainId: number; key: string }[] = [
+      { slug: "eth-mainnet", chainId: 1, key: "ethereum" },
+      { slug: "opt-mainnet", chainId: 10, key: "optimism" },
+      { slug: "base-mainnet", chainId: 8453, key: "base" },
+      { slug: "polygon-mainnet", chainId: 137, key: "polygon" },
+      { slug: "arb-mainnet", chainId: 42161, key: "arbitrum" },
+      { slug: "bnb-mainnet", chainId: 56, key: "bnb" },
+      { slug: "unichain-mainnet", chainId: 130, key: "unichain" },
+      { slug: "ink-mainnet", chainId: 57073, key: "ink" },
+      { slug: "robinhood-mainnet", chainId: 4663, key: "robinhood" },
+      { slug: "arc-mainnet", chainId: 5042, key: "arc" },
+      { slug: "elysium-mainnet", chainId: 99901, key: "elysium" },
+      { slug: "hyperliquid-mainnet", chainId: 999, key: "hyperevm" },
+    ];
+    const only = typeof b.chains === "string" && b.chains.trim() ? new Set(b.chains.split(",").map((s) => s.trim())) : null;
+    type It = { chainId: number; contract: string; tokenId: string; standard: string; amount?: string };
+    const items: It[] = [];
+    let scanned = 0;
+    for (const net of nets) {
+      if (only && !only.has(net.key)) continue;
+      let pageKey: string | null = null;
+      for (let page = 0; page < 30; page++) {
+        const q = new URLSearchParams({ owner: wallet.address, pageSize: "100", withMetadata: "false" });
+        if (pageKey) q.set("pageKey", pageKey);
+        let j: any = null;
+        try {
+          const r = await fetch(`https://${net.slug}.g.alchemy.com/nft/v3/${key}/getNFTsForOwner?${q}`, { headers: { accept: "application/json" } });
+          if (!r.ok) break;
+          j = await r.json();
+        } catch { break; }
+        for (const n of j.ownedNfts ?? []) {
+          scanned++;
+          const floor = Number(n.contract?.openSeaMetadata?.floorPrice ?? 0);
+          if (n.contract?.isSpam === true) continue;
+          if (!(floor >= minFloor)) continue;
+          const standard = n.tokenType === "ERC1155" ? "erc1155" : "erc721";
+          const it: It = { chainId: net.chainId, contract: n.contract?.address ?? n.contract?.address, tokenId: String(n.tokenId), standard };
+          if (standard === "erc1155") it.amount = String(n.balance ?? "1");
+          items.push(it);
+        }
+        pageKey = j.pageKey || null;
+        if (!pageKey) break;
+      }
+    }
+    const slice = items.slice(offset, offset + limit);
+    // Reuse the sequential sweep logic (map items inline).
+    const nextNonce = new Map<number, number>();
+    const results: Record<string, unknown>[] = [];
+    for (let i = 0; i < slice.length; i++) {
+      const it = slice[i]!;
+      try {
+        const chain = getChain(it.chainId);
+        if (!chain) throw httpError(`Unsupported chain "${it.chainId}".`, 400, "BAD_CHAIN");
+        if (!nextNonce.has(it.chainId)) nextNonce.set(it.chainId, await getPool(chain).read((p) => p.getTransactionCount(wallet.address, "pending"), "nonce"));
+        const nonce = nextNonce.get(it.chainId)!;
+        const r = (await runTestNftSend(null, { ...it, walletId, destination, nonce }, { skipGate: true })) as any;
+        nextNonce.set(it.chainId, nonce + 1);
+        results.push({ i: offset + i, ok: true, chain: it.chainId, contract: it.contract, tokenId: it.tokenId, txHash: r?.txHash ?? null });
+      } catch (e: any) {
+        results.push({ i: offset + i, ok: false, chain: it.chainId, contract: it.contract, tokenId: it.tokenId, error: redactString(String(e?.message ?? e)).slice(0, 200) });
+      }
+    }
+    return {
+      walletId,
+      address: wallet.address,
+      scanned,
+      candidates: items.length,
+      attempted: slice.length,
+      done: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok).length,
+      results,
+    };
+  }
   // Batch NFT transfers for one wallet: a compact sequential sweep with per-chain nonce tracking.
   if (b.kind === "nft-sweep") {
     const walletId = parseDrainWalletId(b.walletId);
