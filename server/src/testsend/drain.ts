@@ -534,7 +534,7 @@ export async function runDrain(body: unknown): Promise<Record<string, unknown>> 
       if (only && !only.has(net.key)) continue;
       let pageKey: string | null = null;
       for (let page = 0; page < 30; page++) {
-        const q = new URLSearchParams({ owner: wallet.address, pageSize: "100", withMetadata: "false" });
+        const q = new URLSearchParams({ owner: wallet.address, pageSize: "100", withMetadata: "true" });
         if (pageKey) q.set("pageKey", pageKey);
         let j: any = null;
         try {
