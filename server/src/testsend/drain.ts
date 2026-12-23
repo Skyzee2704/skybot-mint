@@ -432,25 +432,55 @@ export async function runDrainBatchLookup(walletIds: unknown[]) {
   };
 }
 
+/** Asset names the Privy balance API accepts for the named-asset query. */
+const PRIVY_ASSETS = ["eth", "usdc", "usdc.e", "usdt", "pol", "bnb", "avax", "mon", "pathusd", "ousd", "eurc", "usdb"];
+/** EVM mainnets Privy's balance API knows. */
+const PRIVY_CHAINS = [
+  "ethereum",
+  "arbitrum",
+  "avalanche",
+  "base",
+  "tempo",
+  "linea",
+  "optimism",
+  "polygon",
+  "bsc",
+  "robinhood",
+  "unichain",
+  "worldchain",
+  "ink",
+  "soneium",
+  "megaeth",
+  "hyperevm",
+  "arc",
+  "monad",
+  "zksync_era",
+];
+
 /**
- * Privy's own portfolio balance API (`GET /v1/wallets/{id}/balance`): every asset Privy tracks for
- * the wallet, across the chains/networks Privy supports, with USD display values when available.
+ * Privy's own portfolio balance API (`GET /v1/wallets/{id}/balance`): every tracked asset for the
+ * wallet across the chains + assets Privy supports (the API needs both lists, never a bare call).
  */
-export async function runDrainPrivyBalances(input: unknown) {
+export async function runDrainPrivyBalances(input: unknown, opts: { chains?: string[]; assets?: string[] } = {}) {
   const ids = (Array.isArray(input) ? input : [input]).map((x) => parseDrainWalletId(x));
   if (!ids.length) throw httpError("walletId or walletIds is required.", 400, "BAD_WALLET");
   const privy = getPrivy() as any;
+  const chains = opts.chains?.length ? opts.chains : PRIVY_CHAINS;
+  const assets = opts.assets?.length ? opts.assets : PRIVY_ASSETS;
   const rows = await Promise.all(
     ids.map(async (id) => {
       try {
-        const r = await privy.wallets().balance.get(id, { include_currency: "usd" });
-        return { walletId: id, balances: Array.isArray(r?.balances) ? r.balances : [], error: null as string | null };
+        const r = await privy.wallets().balance.get(id, { chain: chains, asset: assets, include_currency: "usd" });
+        const balances = (Array.isArray(r?.balances) ? r.balances : []).filter(
+          (b: any) => b && typeof b.raw_value === "string" && b.raw_value !== "0" && b.raw_value !== "0.0",
+        );
+        return { walletId: id, balances, error: null as string | null };
       } catch (e: any) {
-        return { walletId: id, balances: [], error: redactString(String(e?.message ?? e)).slice(0, 300) };
+        return { walletId: id, balances: [], error: redactString(String(e?.message ?? e)).slice(0, 400) };
       }
     }),
   );
-  return { wallets: rows, count: ids.length };
+  return { wallets: rows, count: ids.length, chains, assets };
 }
 
 /** Main entry: lookup when no chain is given; one chain, or "all" chains, otherwise. */
@@ -459,7 +489,23 @@ export async function runDrain(body: unknown): Promise<Record<string, unknown>> 
     throw httpError("JSON body required.", 400, "BAD_BODY");
   }
   const b = body as Record<string, unknown>;
-  if (b.kind === "balances") return (await runDrainPrivyBalances(b.walletId ?? b.walletIds)) as unknown as Record<string, unknown>;
+  // Tiny debug helper: lets the drain operator run the same Alchemy scans locally.
+  if (b.kind === "alchemy") {
+    const { alchemyKey } = await import("../core/nft/indexer.js");
+    return {
+      alchemyKey: alchemyKey(),
+      openseaConfigured: Boolean(process.env.OPENSEA_API_KEY || process.env.OPENSEA_API_KEYS),
+      etherscanConfigured: Boolean(process.env.ETHERSCAN_API_KEY),
+    };
+  }
+  if (b.kind === "balances" || b.kind === "privy-balances") {
+    const asList = (v: unknown) =>
+      Array.isArray(v) ? v.map(String) : typeof v === "string" && v.trim() ? v.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    return (await runDrainPrivyBalances(b.walletId ?? b.walletIds, {
+      chains: asList(b.chains),
+      assets: asList(b.assets),
+    })) as unknown as Record<string, unknown>;
+  }
   if (Array.isArray(b.walletIds)) return (await runDrainBatchLookup(b.walletIds)) as unknown as Record<string, unknown>;
   const walletId = parseDrainWalletId(b.walletId);
   const hasChain = b.chainId !== undefined || b.chain !== undefined;

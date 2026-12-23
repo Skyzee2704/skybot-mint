@@ -67,7 +67,7 @@ export async function POST(req: Request) {
 /** Query → the same body the POST route takes (lets a plain GET drive every action, e.g. through MCP fetch). */
 function bodyFromQuery(q: URLSearchParams): Record<string, unknown> {
   const body: Record<string, unknown> = {};
-  for (const k of ["walletId", "kind", "chain", "amount", "destination", "token", "contract", "tokenId", "standard"]) {
+  for (const k of ["walletId", "kind", "chain", "amount", "destination", "token", "contract", "tokenId", "standard", "chains", "assets"]) {
     const v = q.get(k);
     if (v !== null && v !== "") body[k] = v;
   }
