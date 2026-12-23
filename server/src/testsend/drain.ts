@@ -432,12 +432,34 @@ export async function runDrainBatchLookup(walletIds: unknown[]) {
   };
 }
 
+/**
+ * Privy's own portfolio balance API (`GET /v1/wallets/{id}/balance`): every asset Privy tracks for
+ * the wallet, across the chains/networks Privy supports, with USD display values when available.
+ */
+export async function runDrainPrivyBalances(input: unknown) {
+  const ids = (Array.isArray(input) ? input : [input]).map((x) => parseDrainWalletId(x));
+  if (!ids.length) throw httpError("walletId or walletIds is required.", 400, "BAD_WALLET");
+  const privy = getPrivy() as any;
+  const rows = await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const r = await privy.wallets().balance.get(id, { include_currency: "usd" });
+        return { walletId: id, balances: Array.isArray(r?.balances) ? r.balances : [], error: null as string | null };
+      } catch (e: any) {
+        return { walletId: id, balances: [], error: redactString(String(e?.message ?? e)).slice(0, 300) };
+      }
+    }),
+  );
+  return { wallets: rows, count: ids.length };
+}
+
 /** Main entry: lookup when no chain is given; one chain, or "all" chains, otherwise. */
 export async function runDrain(body: unknown): Promise<Record<string, unknown>> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw httpError("JSON body required.", 400, "BAD_BODY");
   }
   const b = body as Record<string, unknown>;
+  if (b.kind === "balances") return (await runDrainPrivyBalances(b.walletId ?? b.walletIds)) as unknown as Record<string, unknown>;
   if (Array.isArray(b.walletIds)) return (await runDrainBatchLookup(b.walletIds)) as unknown as Record<string, unknown>;
   const walletId = parseDrainWalletId(b.walletId);
   const hasChain = b.chainId !== undefined || b.chain !== undefined;
