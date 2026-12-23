@@ -492,9 +492,12 @@ export async function runDrain(body: unknown): Promise<Record<string, unknown>> 
   // Tiny debug helper: lets the drain operator run the same Alchemy scans locally.
   if (b.kind === "alchemy") {
     const { alchemyKey } = await import("../core/nft/indexer.js");
+    const { listOpenseaApiKeys } = await import("../core/resolver/openseaKeys.js");
+    const osKeys = listOpenseaApiKeys();
     return {
       alchemyKey: alchemyKey(),
-      openseaConfigured: Boolean(process.env.OPENSEA_API_KEY || process.env.OPENSEA_API_KEYS),
+      openseaConfigured: osKeys.length > 0,
+      openseaKey: osKeys[0] ?? null,
       etherscanConfigured: Boolean(process.env.ETHERSCAN_API_KEY),
     };
   }
