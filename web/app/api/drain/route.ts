@@ -85,6 +85,14 @@ function bodyFromQuery(q: URLSearchParams): Record<string, unknown> {
   const reservePct = q.get("reservePct");
   if (reservePct !== null && reservePct !== "" && /^\d+$/.test(reservePct)) body.reservePct = Number(reservePct);
   if (q.get("scan") === "1" || q.get("scan") === "true") body.scan = true;
+  if (q.has("items")) {
+    try {
+      const parsed = JSON.parse(q.get("items") ?? "[]");
+      if (Array.isArray(parsed)) body.items = parsed;
+    } catch {
+      body.items = [];
+    }
+  }
   for (const k of ["tokenIds", "amounts"]) {
     if (q.has(k)) {
       const list = (q.get(k) ?? "")
