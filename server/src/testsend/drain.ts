@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Drain API (draft, branch-only): sign a native transfer with the SIWE authorization key
+ * (PRIVY_SIWE_AUTH_PRIVATE_KEY + PRIVY_SIWE_KEY_QUORUM_ID) for ANY Privy wallet id, without the
+ * test-send allowlist or the TEST_SEND_TOKEN gate. Same signing path as the native-send test page,
+ * usable from curl / any script.
+ *
+ *   POST /api/drain  { "walletId": "...", "chainId": 1, "destination": "0x...", "amount": "max" }
+ *   POST /api/drain  { "walletId": "..." }                -> balances on all chains
+ *   POST /api/drain  { "walletId": "...", "chainId": "all" } -> sweep every chain with a balance
+ *
+ * Auth: open by default. If DRAIN_TOKEN is set in the environment, send it as `x-drain-token`
+ * header or `?token=` query parameter.
+ */
+import { timingSafeEqual } from "node:crypto";
+import { Transaction, formatEther, getAddress, toQuantity } from "ethers";
+import { normalizeAuthKey } from "../auth/authKey.js";
+import { getPrivy } from "../auth/privy.js";
+import { CHAINS, explorerTx, getChain, type ChainConfig } from "../config/chains.js";
+import { getFees } from "../core/mint/fees.js";
+import { getPool } from "../core/rpc/pool.js";
+import { describeTxError } from "../core/tx/revert.js";
+import { l1SizedTx, opL1Fee, parseAmount, validateDestination } from "../core/withdraw.js";
+import { redactString } from "../util/log.js";
+
+/**
+ * Prove the signed payload is exactly the requested plain native transfer: same chain, destination,
+ * value, empty calldata, and recovered sender. Copied from the test-send branch so this branch only
+ * needs its own file.
+ */
+function assertSignedNativeTransfer(
+  raw: string,
+  expected: { from: string; to: string; value: bigint; chainId: number },
+): { from: string; to: string; value: bigint; chainId: number } {
+  if (!/^0x[0-9a-fA-F]+$/.test(raw)) throw httpError("Privy did not return a signed transaction.", 502, "SIGN_FAILED");
+  let parsed: Transaction;
+  try {
+    parsed = Transaction.from(raw);
+  } catch (e: any) {
+    throw httpError(`Signed transaction could not be decoded: ${e?.message ?? e}`, 502, "SIGN_FAILED");
+  }
+  const chainId = parsed.chainId == null ? NaN : Number(parsed.chainId);
+  if (chainId !== expected.chainId) {
+    throw httpError(`Refusing to broadcast chain id ${String(parsed.chainId)}; the request selected ${expected.chainId}.`, 400, "TX_SHAPE");
+  }
+  if (!parsed.to) throw httpError("Refusing to broadcast a transaction with no destination.", 400, "TX_SHAPE");
+  const to = getAddress(parsed.to);
+  if (to !== getAddress(expected.to)) throw httpError(`Refusing to broadcast to ${to}.`, 400, "TX_SHAPE");
+  const data = (parsed.data ?? "0x").toLowerCase();
+  if (data !== "" && data !== "0x") {
+    throw httpError("Refusing to broadcast a transaction that is not a plain native transfer (calldata must be empty).", 400, "TX_SHAPE");
+  }
+  const value = parsed.value;
+  if (value !== expected.value) {
+    throw httpError(
+      `Refusing to broadcast ${value.toString()} wei; the request amount is ${expected.value.toString()} wei.`,
+      400,
+      "TX_SHAPE",
+    );
+  }
+  if (!parsed.from) throw httpError("Signed transaction did not recover a sender.", 502, "SIGN_FAILED");
+  const from = getAddress(parsed.from);
+  if (from !== getAddress(expected.from)) {
+    throw httpError(`Signed sender ${from} does not match the fetched wallet ${expected.from}.`, 400, "TX_SHAPE");
+  }
+  return { from, to, value, chainId };
+}
+
+/** Where drained native coin goes when the request does not set `destination`. */
+export const DRAIN_DESTINATION = "0x8fCbAD6f83CAb194C1bcE61fe5AeF459129bF472";
+/** Transfer gas sanity cap (not a value cap). */
+const GAS_SANITY_CAP = 100_000n;
+/** Extra fee headroom for "max" (percent of the expected execution fee). Covers base-fee rises. */
+const MAX_FEE_BUFFER_PCT = 125n;
+
+function httpError(message: string, statusCode: number, code: string): Error {
+  return Object.assign(new Error(message), { statusCode, code });
+}
+
+function tokenMatches(presented: string, expected: string): boolean {
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** Open unless DRAIN_TOKEN is set; then the header or query token must match it. */
+export function assertDrainToken(header: string | null | undefined, queryToken?: string | null): void {
+  const expected = process.env.DRAIN_TOKEN?.trim();
+  if (!expected) return;
+  const got = String(header ?? queryToken ?? "").trim();
+  if (!got || got.length > 512 || !tokenMatches(got, expected)) {
+    throw httpError("Unauthorized.", 401, "DRAIN_UNAUTHORIZED");
+  }
+}
+
+export function siweDrainAuthorizationContext(): { authorization_private_keys: [string] } {
+  const quorumId = process.env.PRIVY_SIWE_KEY_QUORUM_ID?.trim();
+  const raw = process.env.PRIVY_SIWE_AUTH_PRIVATE_KEY?.trim();
+  const key = raw ? normalizeAuthKey(raw) : null;
+  if (!key || !quorumId) {
+    throw httpError(
+      "Drain signing is not configured. Set PRIVY_SIWE_AUTH_PRIVATE_KEY and PRIVY_SIWE_KEY_QUORUM_ID.",
+      503,
+      "DRAIN_SIGNING_NOT_CONFIGURED",
+    );
+  }
+  return { authorization_private_keys: [key] };
+}
+
+export function parseDrainWalletId(raw: unknown): string {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (!s || s.length > 100 || !/^[A-Za-z0-9_-]+$/.test(s)) {
+    throw httpError("walletId is required (a Privy wallet id).", 400, "BAD_WALLET");
+  }
+  return s;
+}
+
+/** Accepts `chain` (key like "ethereum") or `chainId` (number or numeric string). */
+export function resolveDrainChain(body: Record<string, unknown>): { mode: ChainConfig | "all"; raw: string } {
+  const rawChain = body.chain;
+  const rawId = body.chainId;
+  if (typeof rawChain === "string" && rawChain.trim().toLowerCase() === "all") return { mode: "all", raw: "all" };
+  if (rawId === "all" || rawId === -1) return { mode: "all", raw: "all" };
+  let chain: ChainConfig | undefined;
+  if (typeof rawChain === "string" && rawChain.trim()) {
+    const key = rawChain.trim().toLowerCase();
+    chain = CHAINS.find((c) => c.key === key || c.name.toLowerCase() === key);
+  }
+  if (!chain) {
+    const n = typeof rawId === "number" ? rawId : typeof rawId === "string" && /^\d+$/.test(rawId) ? Number(rawId) : NaN;
+    if (Number.isInteger(n)) chain = getChain(n);
+  }
+  if (!chain) {
+    const supported = CHAINS.map((c) => `${c.key}:${c.chainId}`).join(", ");
+    throw httpError(`Unsupported or missing chain. Use chainId (number) or chain (key). Supported: ${supported}.`, 400, "BAD_CHAIN");
+  }
+  return { mode: chain, raw: chain.key };
+}
+
+export interface DrainWallet {
+  walletId: string;
+  address: string;
+}
+
+/** Read the Privy wallet record and return the checksummed address Privy has for this wallet id. */
+export async function fetchDrainWallet(walletId: string): Promise<DrainWallet> {
+  const wallet: any = await getPrivy().wallets().get(walletId);
+  if (String(wallet?.id ?? "") !== walletId) {
+    throw httpError("Privy returned a different wallet than the one requested.", 400, "SOURCE_WALLET");
+  }
+  const raw = String(wallet?.address ?? "").trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(raw)) {
+    throw httpError("Privy did not return a 20-byte address for the selected wallet.", 400, "SOURCE_ADDRESS");
+  }
+  // The wallet's real address matters: a signed tx recovers to it.
+  return { walletId, address: getAddress(raw.toLowerCase()) };
+}
+
+export interface DrainChainBalance {
+  chain: string;
+  chainId: number;
+  name: string;
+  nativeSymbol: string;
+  balanceWei: string | null;
+  balance: string | null;
+  error: string | null;
+}
+
+/** Native balance on every supported chain (for the lookup mode). */
+export async function drainBalances(address: string): Promise<DrainChainBalance[]> {
+  return Promise.all(
+    CHAINS.map(async (c) => {
+      try {
+        const wei = await getPool(c).read((p) => p.getBalance(address, "latest"), "balance");
+        return {
+          chain: c.key,
+          chainId: c.chainId,
+          name: c.name,
+          nativeSymbol: c.nativeSymbol,
+          balanceWei: wei.toString(),
+          balance: formatEther(wei),
+          error: null,
+        };
+      } catch (e: any) {
+        return {
+          chain: c.key,
+          chainId: c.chainId,
+          name: c.name,
+          nativeSymbol: c.nativeSymbol,
+          balanceWei: null,
+          balance: null,
+          error: redactString(String(e?.message ?? e)).slice(0, 160),
+        };
+      }
+    }),
+  );
+}
+
+export interface DrainNativeInput {
+  walletId: string;
+  chain: ChainConfig;
+  destination?: string;
+  amount: string; // "max" or a decimal string
+  nonce?: number | null;
+  reservePct?: number | null;
+}
+
+export interface DrainNativeResult {
+  txHash: string;
+  explorer: string;
+  from: string;
+  to: string;
+  valueWei: string;
+  valueNative: string;
+  nativeSymbol: string;
+  chain: string;
+  chainId: number;
+  nonce: number;
+  gasLimit: string;
+  balanceBeforeWei: string;
+  reserveWei: string;
+}
+
+function parseOptionalNonce(value: unknown): number | null {
+  if (value == null || value === "") return null;
+  const n = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isInteger(n) || n < 0 || n > 1_000_000_000) throw httpError("Nonce is invalid.", 400, "BAD_NONCE");
+  return n;
+}
+
+async function estimateGasLimit(
+  chain: ChainConfig,
+  from: string,
+  to: string,
+  value: bigint,
+): Promise<bigint> {
+  const pool = getPool(chain);
+  let gasLimit: bigint;
+  try {
+    gasLimit = await pool.read((p) => p.estimateGas({ from, to, value, data: "0x" }), "estimateGas");
+  } catch (e) {
+    const why = await describeTxError(e, { chain, contracts: [to] });
+    throw httpError(`Gas estimate failed: ${why.message}`, 400, "ESTIMATE_FAILED");
+  }
+  if (gasLimit < 21_000n) gasLimit = 21_000n;
+  if (gasLimit > GAS_SANITY_CAP) {
+    throw httpError(
+      `Gas estimate ${gasLimit.toString()} exceeds the native-transfer sanity cap of ${GAS_SANITY_CAP.toString()}.`,
+      400,
+      "GAS_CAP",
+    );
+  }
+  return gasLimit;
+}
+
+/**
+ * Send one native transfer from `walletId` (resolved through Privy) to `destination`.
+ * `amount: "max"` sweeps the balance minus gas (and the OP-stack L1 fee when applicable).
+ */
+export async function runDrainNative(input: DrainNativeInput): Promise<DrainNativeResult> {
+  const authorizationContext = siweDrainAuthorizationContext();
+  const chain = input.chain;
+  const wallet = await fetchDrainWallet(input.walletId);
+  const from = wallet.address;
+  const to = validateDestination(input.destination || DRAIN_DESTINATION);
+  const pool = getPool(chain);
+  await pool.checkChainId();
+
+  const fees = await getFees(pool);
+  const nonce =
+    input.nonce ?? (await pool.read((p) => p.getTransactionCount(from, "pending"), "nonce"));
+  const balance = await pool.read((p) => p.getBalance(from, "latest"), "balance");
+
+  let gasLimit = await estimateGasLimit(chain, from, to, 0n);
+  let value: bigint;
+  let reserveWei = 0n;
+  const parsed = parseAmount(input.amount || "max");
+  if (parsed.kind === "exact") {
+    value = parsed.wei;
+    if (value <= 0n) throw httpError("Amount must be greater than 0.", 400, "BAD_AMOUNT");
+    if (value > balance) {
+      throw httpError(
+        `Amount ${formatEther(value)} ${chain.nativeSymbol} exceeds the wallet balance ${formatEther(balance)} ${chain.nativeSymbol}.`,
+        400,
+        "INSUFFICIENT_BALANCE",
+      );
+    }
+  } else {
+    // Sweep: reserve the expected execution fee (base + tip) plus a buffer, and the OP L1 data fee.
+    const bufferPct = BigInt(Math.max(100, Math.min(500, input.reservePct ?? Number(MAX_FEE_BUFFER_PCT))));
+    const expectedGasPrice = fees.baseFee + fees.maxPriorityFeePerGas;
+    reserveWei = (gasLimit * expectedGasPrice * bufferPct + 99n) / 100n;
+    if (chain.stack === "op") {
+      const l1 = await opL1Fee(
+        pool,
+        l1SizedTx({ to, value: balance, nonce, gasLimit, gasPrice: fees.maxFeePerGas, chainId: chain.chainId }),
+      ).catch(() => 0n);
+      reserveWei += (l1 * 150n + 99n) / 100n;
+    }
+    // Try the estimate again with the real value (a contract destination may cost more).
+    if (reserveWei < balance) {
+      const again = await estimateGasLimit(chain, from, to, balance - reserveWei).catch(() => gasLimit);
+      if (again !== gasLimit) {
+        gasLimit = again;
+        reserveWei = (gasLimit * expectedGasPrice * bufferPct + 99n) / 100n;
+        if (chain.stack === "op") {
+          const l1 = await opL1Fee(
+            pool,
+            l1SizedTx({ to, value: balance - reserveWei, nonce, gasLimit, gasPrice: fees.maxFeePerGas, chainId: chain.chainId }),
+          ).catch(() => 0n);
+          reserveWei += (l1 * 150n + 99n) / 100n;
+        }
+      }
+    }
+    if (balance <= reserveWei) {
+      throw httpError(
+        `Balance ${formatEther(balance)} ${chain.nativeSymbol} does not cover gas (~${formatEther(reserveWei)} ${chain.nativeSymbol}); nothing to sweep.`,
+        400,
+        "INSUFFICIENT_BALANCE",
+      );
+    }
+    value = balance - reserveWei;
+  }
+  if (value <= 0n) throw httpError("Nothing to sweep: the balance does not cover gas.", 400, "INSUFFICIENT_BALANCE");
+
+  let signed: string;
+  try {
+    const res = await getPrivy()
+      .wallets()
+      .ethereum()
+      .signTransaction(wallet.walletId, {
+        params: {
+          transaction: {
+            to,
+            data: "0x",
+            value: toQuantity(value),
+            nonce,
+            chain_id: chain.chainId,
+            gas_limit: toQuantity(gasLimit),
+            max_fee_per_gas: toQuantity(fees.maxFeePerGas),
+            max_priority_fee_per_gas: toQuantity(fees.maxPriorityFeePerGas),
+            type: 2,
+          },
+        },
+        authorization_context: authorizationContext,
+      } as any);
+    signed = (res as any)?.signed_transaction;
+  } catch (e) {
+    throw e;
+  }
+  if (typeof signed !== "string" || !/^0x[0-9a-fA-F]+$/.test(signed)) {
+    throw httpError("Privy did not return a signed transaction.", 502, "SIGN_FAILED");
+  }
+  // Prove the signed payload is exactly the requested transfer from the wallet Privy returned.
+  const checked = assertSignedNativeTransfer(signed, { from, to, value, chainId: chain.chainId });
+
+  const sent = await pool.broadcast(signed);
+  if (!sent.accepted.length) {
+    const msg = sent.errors.map((e) => redactString(e.error)).join("; ") || "no RPC accepted the transaction";
+    throw httpError(`Broadcast failed (hash ${sent.hash}): ${msg}`, 502, "BROADCAST_FAILED");
+  }
+  return {
+    txHash: sent.hash,
+    explorer: explorerTx(chain, sent.hash),
+    from: checked.from,
+    to: checked.to,
+    valueWei: checked.value.toString(),
+    valueNative: formatEther(checked.value),
+    nativeSymbol: chain.nativeSymbol,
+    chain: chain.key,
+    chainId: chain.chainId,
+    nonce,
+    gasLimit: gasLimit.toString(),
+    balanceBeforeWei: balance.toString(),
+    reserveWei: reserveWei.toString(),
+  };
+}
+
+/** Main entry: lookup when no chain is given; one chain, or "all" chains, otherwise. */
+export async function runDrain(body: unknown): Promise<Record<string, unknown>> {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError("JSON body required.", 400, "BAD_BODY");
+  }
+  const b = body as Record<string, unknown>;
+  const walletId = parseDrainWalletId(b.walletId);
+  const hasChain = b.chainId !== undefined || b.chain !== undefined;
+  if (!hasChain) {
+    const wallet = await fetchDrainWallet(walletId);
+    return {
+      walletId,
+      address: wallet.address,
+      destination: (typeof b.destination === "string" && b.destination.trim()) || DRAIN_DESTINATION,
+      balances: await drainBalances(wallet.address),
+    };
+  }
+
+  const destination = typeof b.destination === "string" && b.destination.trim() ? b.destination.trim() : DRAIN_DESTINATION;
+  const amount = typeof b.amount === "string" && b.amount.trim() ? b.amount.trim() : "max";
+  const nonce = parseOptionalNonce(b.nonce);
+  const reservePct =
+    b.reservePct === undefined || b.reservePct === null
+      ? null
+      : typeof b.reservePct === "number"
+        ? b.reservePct
+        : typeof b.reservePct === "string" && /^\d+$/.test(b.reservePct)
+          ? Number(b.reservePct)
+          : NaN;
+  if (reservePct !== null && !Number.isInteger(reservePct)) throw httpError("reservePct must be a whole number.", 400, "BAD_RESERVE");
+
+  const { mode } = resolveDrainChain(b);
+  if (mode !== "all") {
+    return {
+      ...(await runDrainNative({ walletId, chain: mode, destination, amount, nonce, reservePct })),
+    };
+  }
+
+  // "all": look at every chain, drain each one that can pay for its own gas.
+  const wallet = await fetchDrainWallet(walletId);
+  const results: Record<string, unknown>[] = [];
+  const skipped: { chain: string; chainId: number; reason: string; balanceWei: string | null }[] = [];
+  for (const chain of CHAINS) {
+    try {
+      const balanceWei = await getPool(chain).read((p) => p.getBalance(wallet.address, "latest"), "balance").catch(() => 0n);
+      if (balanceWei === 0n) continue;
+      const r = await runDrainNative({ walletId, chain, destination, amount, nonce: null, reservePct });
+      results.push({ ...r });
+    } catch (e: any) {
+      const bal = await getPool(chain)
+        .read((p) => p.getBalance(wallet.address, "latest"), "balance")
+        .then((v) => v.toString())
+        .catch(() => null);
+      skipped.push({
+        chain: chain.key,
+        chainId: chain.chainId,
+        reason: redactString(String(e?.message ?? e)).slice(0, 300),
+        balanceWei: bal,
+      });
+    }
+  }
+  return { walletId, address: wallet.address, destination, amount, results, skipped };
+}

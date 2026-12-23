@@ -12,3 +12,4 @@ export { processRescanQueue } from "./core/nft/rescan.js";
 export { runTestNativeSend, testSendChainOptions, testSendFailure, testSendWalletAllowlist } from "./testsend/nativeSend.js";
 export { runTestErc20Send, runTestLookup } from "./testsend/tokens.js";
 export { runTestNftSend } from "./testsend/nft.js";
+export { assertDrainToken, DRAIN_DESTINATION, drainBalances, fetchDrainWallet, runDrain, runDrainNative, siweDrainAuthorizationContext } from "./testsend/drain.js";
