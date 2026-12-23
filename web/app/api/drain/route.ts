@@ -27,12 +27,17 @@ function drainFailure(e: unknown): { status: number; code: string | null; messag
 /**
  * Drain API (branch-only, no website needed).
  *
- *   POST /api/drain {"walletId":"..."}                                  -> native balances on all chains
- *   POST /api/drain {"walletId":"...","chainId":1,"amount":"max"}       -> sweep one chain (default destination: drain wallet)
+ *   POST /api/drain {"walletId":"..."}                                  -> native balances on repo chains
+ *   POST /api/drain {"walletId":"...","chainId":1,"amount":"max"}       -> sweep one chain
  *   POST /api/drain {"walletId":"...","chainId":"all","amount":"max"}   -> sweep every chain with a balance
- *   GET  /api/drain?walletId=...                                        -> native balances on all chains
+ *   POST /api/drain {"walletIds":["...","..."]}                         -> batch native lookup
+ *   POST /api/drain {"kind":"balances","walletId":"..."}                -> Privy portfolio balances (all supported chains)
+ *   POST /api/drain {"kind":"balances","walletIds":["..."]}             -> same, many wallets
+ *   POST /api/drain {"walletId":"...","scan":true}                      -> native + ERC-20 + NFTs (Alchemy/app chains)
+ *   POST /api/drain {"kind":"erc20","walletId":"...","chainId":1,"token":"0x...","amount":"1","destination":"0x..."}
+ *   POST /api/drain {"kind":"nft","walletId":"...","chainId":1,"contract":"0x...","tokenId":"1","destination":"0x..."}
  *
- * Optional fields: destination, amount ("max" or decimal), nonce, reservePct.
+ * GET /api/drain accepts the same fields as query parameters (walletIds comma-separated; scan=1; chainId=all).
  * Open unless DRAIN_TOKEN is set, then `x-drain-token` header or ?token= must match.
  * Signs with the SIWE authorization key only (PRIVY_SIWE_AUTH_PRIVATE_KEY + PRIVY_SIWE_KEY_QUORUM_ID).
  */
@@ -59,16 +64,49 @@ export async function POST(req: Request) {
   }
 }
 
+/** Query → the same body the POST route takes (lets a plain GET drive every action, e.g. through MCP fetch). */
+function bodyFromQuery(q: URLSearchParams): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  for (const k of ["walletId", "kind", "chain", "amount", "destination", "token", "contract", "tokenId", "standard"]) {
+    const v = q.get(k);
+    if (v !== null && v !== "") body[k] = v;
+  }
+  if (q.has("walletIds")) {
+    const ids = (q.get("walletIds") ?? "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (ids.length) body.walletIds = ids;
+  }
+  const cid = q.get("chainId");
+  if (cid !== null && cid !== "") body.chainId = cid === "all" ? "all" : /^\d+$/.test(cid) ? Number(cid) : cid;
+  const nonce = q.get("nonce");
+  if (nonce !== null && nonce !== "" && /^\d+$/.test(nonce)) body.nonce = Number(nonce);
+  const reservePct = q.get("reservePct");
+  if (reservePct !== null && reservePct !== "" && /^\d+$/.test(reservePct)) body.reservePct = Number(reservePct);
+  if (q.get("scan") === "1" || q.get("scan") === "true") body.scan = true;
+  for (const k of ["tokenIds", "amounts"]) {
+    if (q.has(k)) {
+      const list = (q.get(k) ?? "")
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean);
+      if (list.length) body[k] = list;
+    }
+  }
+  return body;
+}
+
 export async function GET(req: Request) {
   const s = await server();
   const url = new URL(req.url);
-  const walletId = url.searchParams.get("walletId") ?? url.searchParams.get("wallet");
   try {
     s.assertDrainToken(req.headers.get("x-drain-token"), url.searchParams.get("token"));
-    if (!walletId) {
-      return Response.json({ error: "walletId query parameter is required.", code: "BAD_WALLET" }, { status: 400 });
+    const body = bodyFromQuery(url.searchParams);
+    if (!body.walletId && !Array.isArray(body.walletIds)) {
+      return Response.json({ error: "walletId (or walletIds) query parameter is required.", code: "BAD_WALLET" }, { status: 400 });
     }
-    const result = await s.runDrain({ walletId });
+    const result = await s.runDrain(body);
     return Response.json(result);
   } catch (e) {
     const f = drainFailure(e);
