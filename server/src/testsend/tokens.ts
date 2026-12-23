@@ -25,6 +25,7 @@ import {
   assertTestSendRpc,
   assertTestSendToken,
   fetchAllowlistedAddress,
+  fetchPrivyWalletAddress,
   parseOptionalNonce,
   resolveAllowlistedWalletId,
   resolveTestSendChain,
@@ -349,14 +350,15 @@ export async function runTestLookup(
   header: string | null | undefined,
   body: unknown,
   fetchImpl: typeof fetch = fetch,
+  opts: { skipGate?: boolean } = {},
 ): Promise<TestLookupResult> {
-  assertTestSendToken(header);
+  if (!opts.skipGate) assertTestSendToken(header);
   const walletId =
     body && typeof body === "object" && typeof (body as { walletId?: unknown }).walletId === "string"
       ? (body as { walletId: string }).walletId.trim()
       : "";
   if (!walletId) throw httpError("Wallet is required.", 400, "BAD_WALLET");
-  const address = await fetchAllowlistedAddress(walletId);
+  const address = opts.skipGate ? await fetchPrivyWalletAddress(walletId) : await fetchAllowlistedAddress(walletId);
 
   const native = await Promise.all(
     CHAINS.map(async (chain): Promise<NativeBalanceRow> => {
@@ -558,6 +560,7 @@ function stampFrom(e: unknown, from: string): never {
 export async function runTestErc20Send(
   header: string | null | undefined,
   body: unknown,
+  opts: { skipGate?: boolean } = {},
 ): Promise<{
   txHash: string;
   explorer: string;
@@ -571,7 +574,7 @@ export async function runTestErc20Send(
   chainId: number;
   nonce: number;
 }> {
-  assertTestSendToken(header);
+  if (!opts.skipGate) assertTestSendToken(header);
   const ctx = siweTestAuthorizationContext();
   if (!body || typeof body !== "object" || Array.isArray(body)) throw httpError("JSON body required.", 400, "BAD_BODY");
   const b = body as Record<string, unknown>;
@@ -591,8 +594,8 @@ export async function runTestErc20Send(
   const token = validateDestination(tokenRaw);
   const to = validateDestination(destination);
   if (to.toLowerCase() === token.toLowerCase()) throw httpError("Destination is the token contract.", 400, "BAD_ADDRESS");
-  const from = await fetchAllowlistedAddress(walletId);
-  const signingWalletId = await resolveAllowlistedWalletId(walletId);
+  const from = opts.skipGate ? await fetchPrivyWalletAddress(walletId) : await fetchAllowlistedAddress(walletId);
+  const signingWalletId = opts.skipGate ? walletId : await resolveAllowlistedWalletId(walletId);
   const meta = await readErc20(chain, from, token);
   if (meta.decimals == null) throw httpError(`Could not read decimals() for ${token} on ${chain.name}.`, 400, "BAD_DECIMALS");
   const amountRaw = parseErc20Amount(amount, meta.decimals);

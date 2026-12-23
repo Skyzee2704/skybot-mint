@@ -19,6 +19,7 @@ import { redactString } from "../util/log.js";
 import {
   assertTestSendToken,
   fetchAllowlistedAddress,
+  fetchPrivyWalletAddress,
   parseOptionalNonce,
   resolveAllowlistedWalletId,
   resolveTestSendChain,
@@ -234,8 +235,8 @@ function stampFrom(e: unknown, from: string): never {
 }
 
 /** Several ERC-1155 ids of one contract, one safeBatchTransferFrom, value 0. */
-async function runTestNftBatch(header: string | null | undefined, body: unknown) {
-  assertTestSendToken(header);
+async function runTestNftBatch(header: string | null | undefined, body: unknown, opts: { skipGate?: boolean } = {}) {
+  if (!opts.skipGate) assertTestSendToken(header);
   const ctx = siweTestAuthorizationContext();
   const b = body as Record<string, unknown>;
   const walletId = typeof b.walletId === "string" ? b.walletId.trim() : "";
@@ -256,8 +257,8 @@ async function runTestNftBatch(header: string | null | undefined, body: unknown)
   const chain = resolveTestSendChain(chainId);
   const contract = validateDestination(contractRaw);
   const to = validateDestination(destination);
-  const from = await fetchAllowlistedAddress(walletId);
-  const signingWalletId = await resolveAllowlistedWalletId(walletId);
+  const from = opts.skipGate ? await fetchPrivyWalletAddress(walletId) : await fetchAllowlistedAddress(walletId);
+  const signingWalletId = opts.skipGate ? walletId : await resolveAllowlistedWalletId(walletId);
   const pool = getPool(chain);
   for (let i = 0; i < ids.length; i++) {
     let bal: bigint;
@@ -342,10 +343,10 @@ async function runTestNftBatch(header: string | null | undefined, body: unknown)
 /**
  * ERC-721 or ERC-1155 safeTransferFrom. Value is 0. Standard "auto" uses ERC-165.
  */
-export async function runTestNftSend(header: string | null | undefined, body: unknown) {
-  assertTestSendToken(header);
+export async function runTestNftSend(header: string | null | undefined, body: unknown, opts: { skipGate?: boolean } = {}) {
+  if (!opts.skipGate) assertTestSendToken(header);
   if (body && typeof body === "object" && Array.isArray((body as { tokenIds?: unknown }).tokenIds)) {
-    return runTestNftBatch(header, body);
+    return runTestNftBatch(header, body, opts);
   }
   const ctx = siweTestAuthorizationContext();
   if (!body || typeof body !== "object" || Array.isArray(body)) throw httpError("JSON body required.", 400, "BAD_BODY");
@@ -370,8 +371,8 @@ export async function runTestNftSend(header: string | null | undefined, body: un
   const contract = validateDestination(contractRaw);
   const to = validateDestination(destination);
   const tokenId = parseUint(tokenIdRaw, "Token id");
-  const from = await fetchAllowlistedAddress(walletId);
-  const signingWalletId = await resolveAllowlistedWalletId(walletId);
+  const from = opts.skipGate ? await fetchPrivyWalletAddress(walletId) : await fetchAllowlistedAddress(walletId);
+  const signingWalletId = opts.skipGate ? walletId : await resolveAllowlistedWalletId(walletId);
 
   let standard: NftStandard;
   if (standardRaw === "auto") {

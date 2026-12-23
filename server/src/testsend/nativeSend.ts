@@ -288,6 +288,11 @@ export function siweTestAuthorizationContext(): { authorization_private_keys: [s
 /** Allowlisted Privy wallet's checksummed address, read from Privy (same as the old env-id flow). */
 export async function fetchAllowlistedAddress(walletId: string): Promise<string> {
   assertWalletAllowed(walletId);
+  return fetchPrivyWalletAddress(walletId);
+}
+
+/** Privy wallet's checksummed address, WITHOUT the test-send allowlist check (drain endpoints). */
+export async function fetchPrivyWalletAddress(walletId: string): Promise<string> {
   const wallet: any = await getPrivy().wallets().get(walletId);
   if (String(wallet?.id ?? "") !== walletId) {
     throw httpError("Privy returned a different wallet than the one requested.", 400, "SOURCE_WALLET");

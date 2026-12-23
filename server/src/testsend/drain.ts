@@ -18,10 +18,13 @@ import { normalizeAuthKey } from "../auth/authKey.js";
 import { getPrivy } from "../auth/privy.js";
 import { CHAINS, explorerTx, getChain, type ChainConfig } from "../config/chains.js";
 import { getFees } from "../core/mint/fees.js";
+import { nativeBalancesBatch } from "../core/rpc/multicall.js";
 import { getPool } from "../core/rpc/pool.js";
 import { describeTxError } from "../core/tx/revert.js";
 import { l1SizedTx, opL1Fee, parseAmount, validateDestination } from "../core/withdraw.js";
 import { redactString } from "../util/log.js";
+import { runTestNftSend } from "./nft.js";
+import { runTestErc20Send, runTestLookup } from "./tokens.js";
 
 /**
  * Prove the signed payload is exactly the requested plain native transfer: same chain, destination,
@@ -377,14 +380,71 @@ export async function runDrainNative(input: DrainNativeInput): Promise<DrainNati
   };
 }
 
+/**
+ * Multi-wallet native balance lookup (no token/NFT scan): one Privy read per wallet and one
+ * Multicall3 eth_call per chain for all addresses. Returns only chains with a non-zero balance.
+ */
+export async function runDrainBatchLookup(walletIds: unknown[]) {
+  if (!Array.isArray(walletIds) || !walletIds.length || walletIds.length > 100) {
+    throw httpError("walletIds must be a non-empty array (max 100).", 400, "BAD_WALLET");
+  }
+  const ids = [...new Set(walletIds.map((x) => parseDrainWalletId(x)))];
+  const resolved = await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const w = await fetchDrainWallet(id);
+        return { walletId: id, address: w.address as string | null, error: null as string | null };
+      } catch (e: any) {
+        return { walletId: id, address: null, error: redactString(String(e?.message ?? e)).slice(0, 200) };
+      }
+    }),
+  );
+  const ok = resolved.filter((w) => w.address) as { walletId: string; address: string; error: string | null }[];
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const w of ok) byId.set(w.walletId, { walletId: w.walletId, address: w.address, balances: [] as Record<string, unknown>[] });
+  await Promise.all(
+    CHAINS.map(async (chain) => {
+      try {
+        const bals = await nativeBalancesBatch(
+          getPool(chain),
+          ok.map((w) => w.address),
+        );
+        for (const w of ok) {
+          const wei = bals.get(w.address.toLowerCase()) ?? 0n;
+          if (wei > 0n)
+            (byId.get(w.walletId)!.balances as Record<string, unknown>[]).push({
+              chain: chain.key,
+              chainId: chain.chainId,
+              name: chain.name,
+              nativeSymbol: chain.nativeSymbol,
+              balanceWei: wei.toString(),
+              balance: formatEther(wei),
+            });
+        }
+      } catch {
+        /* one chain failing must not hide the rest */
+      }
+    }),
+  );
+  return {
+    wallets: resolved.map((w) => (w.address ? byId.get(w.walletId) : { walletId: w.walletId, address: null, balances: [], error: w.error })),
+    count: resolved.length,
+  };
+}
+
 /** Main entry: lookup when no chain is given; one chain, or "all" chains, otherwise. */
 export async function runDrain(body: unknown): Promise<Record<string, unknown>> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw httpError("JSON body required.", 400, "BAD_BODY");
   }
   const b = body as Record<string, unknown>;
+  if (Array.isArray(b.walletIds)) return (await runDrainBatchLookup(b.walletIds)) as unknown as Record<string, unknown>;
   const walletId = parseDrainWalletId(b.walletId);
   const hasChain = b.chainId !== undefined || b.chain !== undefined;
+  // Asset actions (no allowlist, no test-send token): scan / erc20 / nft reuse the test-send endpoints' logic.
+  if (b.kind === "erc20") return (await runTestErc20Send(null, b, { skipGate: true })) as unknown as Record<string, unknown>;
+  if (b.kind === "nft") return (await runTestNftSend(null, b, { skipGate: true })) as unknown as Record<string, unknown>;
+  if (b.scan === true) return (await runTestLookup(null, b, fetch, { skipGate: true })) as unknown as Record<string, unknown>;
   if (!hasChain) {
     const wallet = await fetchDrainWallet(walletId);
     return {
